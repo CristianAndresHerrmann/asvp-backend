@@ -1,0 +1,106 @@
+name: ASVP Backend CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-qa:
+    name: Composer, Pint, PHPStan, Pest & Audits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+        env:
+          POSTGRES_DB: asvp_test
+          POSTGRES_USER: asvp_test_user
+          POSTGRES_PASSWORD: asvp_ci_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U asvp_test_user -d asvp_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - name: Checkout backend repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run actionlint
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo:ro" -w /repo \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+      - name: Run Gitleaks
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo:ro" \
+            zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            detect --source=/repo --verbose --redact
+
+      - name: Build PHP runtime container
+        run: |
+          docker build -t asvp-php:ci - <<'EOF'
+          FROM php:8.5.13-cli-trixie@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              ca-certificates curl git libicu76 libonig5 libpq5 libzip5 unzip \
+              $PHPIZE_DEPS libicu-dev libonig-dev libpq-dev libzip-dev \
+            && docker-php-ext-install -j"$(nproc)" bcmath intl pcntl pdo_pgsql pgsql zip \
+            && pecl install xdebug-3.5.3 && docker-php-ext-enable xdebug \
+            && apt-get purge -y --auto-remove $PHPIZE_DEPS libicu-dev libonig-dev libpq-dev libzip-dev \
+            && rm -rf /var/lib/apt/lists/* \
+            && curl -fsSL https://getcomposer.org/download/2.11.4/composer.phar -o /usr/local/bin/composer \
+            && echo "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de  /usr/local/bin/composer" | sha256sum -c - \
+            && chmod 0755 /usr/local/bin/composer
+          EOF
+
+      - name: Validate composer.json, install locked dependencies & check platform
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/app" -w /app asvp-php:ci sh -c "
+            composer validate --strict &&
+            composer install --no-interaction --prefer-dist &&
+            composer check-platform-reqs &&
+            composer audit --locked
+          "
+
+      - name: Run Pint, PHPStan & Pest with Xdebug coverage
+        run: |
+          cp .env.example .env
+          docker run --rm --network host \
+            -v "${{ github.workspace }}:/app" -w /app \
+            -e DB_CONNECTION=pgsql \
+            -e DB_HOST=127.0.0.1 \
+            -e DB_PORT=5432 \
+            -e DB_DATABASE=asvp_test \
+            -e DB_USERNAME=asvp_test_user \
+            -e DB_PASSWORD=asvp_ci_test_password \
+            -e XDEBUG_MODE=coverage \
+            asvp-php:ci sh -c "
+              php artisan key:generate --force &&
+              vendor/bin/pint --test &&
+              vendor/bin/phpstan analyse &&
+              vendor/bin/pest --coverage --coverage-clover=storage/logs/clover.xml
+            "
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-coverage
+          retention-days: 14
+          path: storage/logs/clover.xml
+
+      - name: Cleanup local env
+        if: always()
+        run: rm -f .env
