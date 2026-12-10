@@ -62,7 +62,8 @@ jobs:
             && rm -rf /var/lib/apt/lists/* \
             && curl -fsSL https://getcomposer.org/download/2.11.4/composer.phar -o /usr/local/bin/composer \
             && echo "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de  /usr/local/bin/composer" | sha256sum -c - \
-            && chmod 0755 /usr/local/bin/composer
+            && chmod 0755 /usr/local/bin/composer \
+            && echo "memory_limit=512M" > /usr/local/etc/php/conf.d/99-ci.ini
           EOF
 
       - name: Validate composer.json, install locked dependencies & check platform
@@ -89,7 +90,7 @@ jobs:
             asvp-php:ci sh -c "
               php artisan key:generate --force &&
               vendor/bin/pint --test &&
-              vendor/bin/phpstan analyse &&
+              vendor/bin/phpstan analyse --memory-limit=512M &&
               vendor/bin/pest --coverage --coverage-clover=storage/logs/clover.xml
             "
 
