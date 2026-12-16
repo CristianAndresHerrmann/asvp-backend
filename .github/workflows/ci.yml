@@ -2,7 +2,7 @@ name: ASVP Backend CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [development, master]
   pull_request:
 
 permissions:
